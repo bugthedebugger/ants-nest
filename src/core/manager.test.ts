@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDesktopNamed, createDesktopQuick, createFileQuick, createNamed, createQuick, doctor, expireTunnel, listTunnels, stopTunnel, updateCloudflared } from "./manager";
+import { createDesktopNamed, createDesktopQuick, createFileQuick, createNamed, createQuick, createQuickWithHostname, doctor, expireTunnel, listTunnels, stopTunnel, updateCloudflared, updateTunnel } from "./manager";
 import { readState, updateState } from "./store";
 import { isRunning } from "./cloudflared";
 
@@ -179,7 +179,7 @@ process.exit(1);
     expect(quick.publicUrl).toBe("https://review.tunnels.example.com");
     await stopTunnel(quick.id);
 
-    const named = await createDesktopNamed({ name: "Documentation", description: "Desktop-selected named hostname", origin: "3000", hostname: "docs.tunnels.example.com" });
+    const named = await createDesktopNamed({ name: "Documentation", description: "Desktop-selected named hostname", origin: "3000", hostname: "docs" });
     expect(named.publicUrl).toBe("https://docs.tunnels.example.com");
     await stopTunnel(named.id);
   }, 10_000);
@@ -188,4 +188,66 @@ process.exit(1);
     await expect(createDesktopNamed({ name: "Bad route", description: "Outside the configured zone", origin: "3000", hostname: "outside.example.org" })).rejects.toThrow("must be under tunnels.example.com");
     await expect(createDesktopNamed({ name: "Deep route", description: "Would require deeper TLS coverage", origin: "3000", hostname: "deep.docs.tunnels.example.com" })).rejects.toThrow("first-level hostname");
   });
+
+  it("edits an existing service tunnel origin and metadata in place without changing its URL", async () => {
+    const created = await createDesktopNamed({ name: "Hearth", description: "Old LAN IP", origin: "http://192.168.68.63:8787", hostname: "hearth.tunnels.example.com" });
+    const updated = await updateTunnel(created.id, {
+      name: "Hearth Local",
+      description: "Loopback origin",
+      origin: "http://127.0.0.1:8787",
+    });
+
+    expect(updated.id).toBe(created.id);
+    expect(updated.tunnelId).toBe(created.tunnelId);
+    expect(updated.pid).toBe(created.pid);
+    expect(updated.publicUrl).toBe("https://hearth.tunnels.example.com");
+    expect(updated.origin).toBe("http://127.0.0.1:8787");
+    expect(updated.name).toBe("Hearth Local");
+    expect(updated.description).toBe("Loopback origin");
+    expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).endsWith("/configurations") && init?.method === "PUT" && String(init?.body).includes("http://127.0.0.1:8787"))).toBe(true);
+    await stopTunnel(created.id);
+  }, 10_000);
+
+  it("edits a file share path and token protection and restarts its local server", async () => {
+    const firstFile = path.join(directory, "first.html");
+    const secondFile = path.join(directory, "second.html");
+    await fs.writeFile(firstFile, "<h1>First</h1>");
+    await fs.writeFile(secondFile, "<h1>Second</h1>");
+
+    const created = await createFileQuick({ name: "Doc Share", description: "Initial file", path: firstFile, expiresInSeconds: 300 });
+    const initialPid = created.fileServerPid;
+    const initialUrl = created.publicUrl;
+
+    const updatedPath = await updateTunnel(created.id, { path: secondFile });
+    expect(updatedPath.sharedPath).toBe(await fs.realpath(secondFile));
+    expect(updatedPath.fileServerPid).not.toBe(initialPid);
+    expect(isRunning(initialPid)).toBe(false);
+    expect(isRunning(updatedPath.fileServerPid)).toBe(true);
+    expect(updatedPath.publicUrl).toBe(initialUrl);
+
+    const madePublic = await updateTunnel(created.id, { tokenRequired: false });
+    expect(madePublic.tokenRequired).toBe(false);
+    expect(madePublic.publicUrl).toBe(madePublic.baseUrl);
+    await stopTunnel(created.id);
+  }, 10_000);
+
+  it("updates and clears expiration on named tunnels while protecting quick and remote tunnels", async () => {
+    const named = await createDesktopNamed({ name: "API", description: "Named API", origin: "3000", hostname: "api.tunnels.example.com" });
+    const withExpiry = await updateTunnel(named.id, { expiresInSeconds: 600 });
+    expect(withExpiry.expiresAt).toBeTruthy();
+    expect(isRunning(withExpiry.expiryPid)).toBe(true);
+
+    const cleared = await updateTunnel(named.id, { clearExpiration: true });
+    expect(cleared.expiresAt).toBeUndefined();
+    expect(cleared.expiresInSeconds).toBeUndefined();
+    await stopTunnel(named.id);
+
+    const quick = await createQuick({ name: "Quick", description: "Temp", origin: "3000", expiresInSeconds: 300 });
+    await expect(updateTunnel(quick.id, { clearExpiration: true })).rejects.toThrow("Quick shares must have an expiration time");
+    await stopTunnel(quick.id);
+
+    const remote = await createQuickWithHostname({ name: "Remote access", description: "Remote", origin: "http://127.0.0.1:41234" }, "remote");
+    await expect(updateTunnel(remote.id, { origin: "http://127.0.0.1:41235" })).rejects.toThrow("Remote access tunnel cannot be edited");
+    await stopTunnel(remote.id);
+  }, 10_000);
 });

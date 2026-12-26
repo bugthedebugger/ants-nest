@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowUpRight, Check, ChevronDown, CircleStop, Clock3, Cloud, Copy, FileText, FolderOpen, LockKeyhole, Monitor, MonitorSmartphone, Moon, MoreHorizontal, Play, Plus, QrCode, Radio, RefreshCw, Settings2, ShieldCheck, Sun, Terminal, Trash2, X, Zap } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, CircleStop, Clock3, Cloud, Copy, FileText, FolderOpen, LockKeyhole, Monitor, MonitorSmartphone, Moon, MoreHorizontal, Pencil, Play, Plus, QrCode, Radio, RefreshCw, Settings2, ShieldCheck, Sun, Terminal, Trash2, X, Zap } from "lucide-react";
 import QRCode from "qrcode";
 import appIconUrl from "../../assets/icon.png";
-import type { AppUpdateState, CliInstallationStatus, CloudflareSetupInput, DoctorResult, RemoteAccessState, ResolvedTheme, TunnelView } from "../shared/types";
+import type { AppUpdateState, CliInstallationStatus, CloudflareSetupInput, DoctorResult, RemoteAccessState, ResolvedTheme, TunnelView, UpdateTunnelInput } from "../shared/types";
 import { formatRemaining } from "../shared/duration";
 import { hostnameFromSubdomain } from "../shared/validation";
 
 type Page = "tunnels" | "remote" | "settings";
-type Modal = "tunnel" | "logs" | "qr" | null;
+type Modal = "tunnel" | "edit" | "logs" | "qr" | null;
 type ThemePreference = "system" | "light" | "dark";
 
 function message(error: unknown) {
@@ -146,6 +146,12 @@ export function App() {
     setSelected(tunnel); setLogs(await window.antsNest.logs(tunnel.id)); setModal("logs");
   }
 
+  function showEdit(tunnel: TunnelView) {
+    setSelected(tunnel);
+    setError(undefined);
+    setModal("edit");
+  }
+
   async function showShareQr(tunnel: TunnelView) {
     if (!tunnel.publicUrl) return;
     setSelected(tunnel);
@@ -227,6 +233,7 @@ export function App() {
           {!tunnels.length ? <Empty /> : <div className="tunnel-list">
           {tunnels.map((tunnel) => <TunnelRow key={tunnel.id} tunnel={tunnel} busy={busy === tunnel.id}
             onToggle={() => void action(tunnel.id, () => tunnel.status === "online" ? window.antsNest.stop(tunnel.id) : window.antsNest.start(tunnel.id))}
+            onEdit={() => showEdit(tunnel)}
             onLogs={() => void showLogs(tunnel).catch((e) => setError(message(e)))}
             onQr={() => void showShareQr(tunnel).catch((e) => setError(message(e)))}
             onRemove={() => void action(tunnel.id, () => window.antsNest.remove(tunnel.id))} />)}
@@ -247,6 +254,7 @@ export function App() {
       </main>
 
       {modal === "tunnel" && <TunnelModal installed={doctor?.installed ?? false} proxyDomain={doctor?.proxyDomain} onClose={() => setModal(null)} onComplete={async (task) => { if (await action("create", task)) setModal(null); }} busy={busy === "create"} />}
+      {modal === "edit" && selected && <EditTunnelModal tunnel={selected} proxyDomain={doctor?.proxyDomain} error={error} onDismissError={() => setError(undefined)} onClose={() => setModal(null)} onComplete={async (task) => { if (await action(`edit-${selected.id}`, task)) setModal(null); }} busy={busy === `edit-${selected.id}`} />}
       {modal === "logs" && selected && <LogsModal tunnel={selected} logs={logs} onClose={() => setModal(null)} />}
       {modal === "qr" && selected?.publicUrl && <ShareQrModal tunnel={selected} qrCode={shareQrCode} onClose={() => setModal(null)} />}
     </div>
@@ -300,7 +308,7 @@ function Empty() {
   return <div className="empty"><h3>No tunnels yet</h3><p>Create one with the button above or ask an agent to run the Ants Nest CLI.</p></div>;
 }
 
-function TunnelRow({ tunnel, busy, onToggle, onLogs, onQr, onRemove }: { tunnel: TunnelView; busy: boolean; onToggle(): void; onLogs(): void; onQr(): void; onRemove(): void }) {
+function TunnelRow({ tunnel, busy, onToggle, onEdit, onLogs, onQr, onRemove }: { tunnel: TunnelView; busy: boolean; onToggle(): void; onEdit(): void; onLogs(): void; onQr(): void; onRemove(): void }) {
   const online = tunnel.status === "online";
   return <article className="tunnel-row">
     <div className="tunnel-content">
@@ -310,7 +318,7 @@ function TunnelRow({ tunnel, busy, onToggle, onLogs, onQr, onRemove }: { tunnel:
       <div className="tunnel-meta"><span>{tunnel.sharedPath || tunnel.origin}</span>{tunnel.sharedPath && <><i/><span className="access-meta"><LockKeyhole size={10}/>{tunnel.tokenRequired === false ? "Public" : "Token protected"}</span></>}<i/><span>{tunnel.expiresAt ? `Expires ${formatRemaining(tunnel.expiresAt)}` : `Started ${relativeTime(tunnel.startedAt)}`}</span></div>
     </div>
     <div className="row-actions"><button className={`toggle ${online ? "stop" : "start"}`} disabled={busy} onClick={onToggle}>{busy ? <RefreshCw className="spin" size={15}/> : online ? <CircleStop size={15}/> : <Play size={15}/>} {online ? "Release" : "Start"}</button>
-      <div className="menu"><button className="icon-button"><MoreHorizontal size={17}/></button><div className="menu-pop"><button onClick={onLogs}><FileText size={14}/> Logs</button><button className="danger" onClick={onRemove}><Trash2 size={14}/> Remove</button></div></div>
+      <div className="menu"><button className="icon-button"><MoreHorizontal size={17}/></button><div className="menu-pop"><button onClick={onEdit}><Pencil size={14}/> Edit</button><button onClick={onLogs}><FileText size={14}/> Logs</button><button className="danger" onClick={onRemove}><Trash2 size={14}/> Remove</button></div></div>
     </div>
   </article>;
 }
@@ -347,6 +355,71 @@ function TunnelModal({ installed, proxyDomain, busy, onClose, onComplete }: { in
     {kind === "quick" && <label>Required expiration<SelectMenu placement="up" value={expirationMode} icon={<Clock3 size={14}/>} options={[{ value: "900", label: "15 minutes" }, { value: "3600", label: "1 hour" }, { value: "14400", label: "4 hours" }, { value: "86400", label: "24 hours" }, { value: "exact", label: "Specific date & time", description: "Choose an exact cutoff" }]} onChange={setExpirationMode}/>{expirationMode === "exact" && <div className="datetime-wrap"><Clock3 size={14}/><input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} required /></div>}<small>{expirationMode === "exact" ? "Uses this computer’s local timezone." : "Every Quick Share is stopped by a background watchdog even when Ants Nest is closed."}</small></label>}
     {kind === "named" && <label>Release hostname<SelectMenu placement="up" value={expirationMode} icon={<Clock3 size={14}/>} options={[{ value: "", label: "Manual release", description: "Until stopped or removed" }, { value: "900", label: "After 15 minutes" }, { value: "3600", label: "After 1 hour" }, { value: "14400", label: "After 4 hours" }, { value: "86400", label: "After 24 hours" }, { value: "exact", label: "Specific date & time", description: "Choose an exact cutoff" }]} onChange={setExpirationMode}/>{expirationMode === "exact" && <div className="datetime-wrap"><Clock3 size={14}/><input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} required /></div>}<small>Stopping, removing, or expiration deletes the owned DNS record and Cloudflare Tunnel.</small></label>}
     <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy || !installed || !proxyDomain}>{busy ? <><RefreshCw className="spin" size={15}/> Connecting…</> : <><Radio size={15}/> Create & start</>}</button></div>
+  </form></div>;
+}
+
+function EditTunnelModal({ tunnel, proxyDomain, error, busy, onDismissError, onClose, onComplete }: { tunnel: TunnelView; proxyDomain?: string | undefined; error?: string | undefined; busy: boolean; onDismissError(): void; onClose(): void; onComplete(task: () => Promise<unknown>): Promise<void> }) {
+  const isFileShare = Boolean(tunnel.sharedPath);
+  const initialSubdomain = tunnel.hostname && proxyDomain && tunnel.hostname.endsWith(`.${proxyDomain}`)
+    ? tunnel.hostname.slice(0, -(proxyDomain.length + 1))
+    : "";
+  const canEditHostname = Boolean(proxyDomain && tunnel.tunnelId && initialSubdomain && !initialSubdomain.includes("."));
+  const [name, setName] = useState(tunnel.name);
+  const [description, setDescription] = useState(tunnel.description);
+  const [origin, setOrigin] = useState(tunnel.origin);
+  const [sharedPath, setSharedPath] = useState(tunnel.sharedPath || "");
+  const [tokenRequired, setTokenRequired] = useState(tunnel.tokenRequired !== false);
+  const [subdomain, setSubdomain] = useState(initialSubdomain);
+  const [expirationMode, setExpirationMode] = useState("keep");
+  const [expiresAt, setExpiresAt] = useState(() => {
+    const base = tunnel.expiresAt ? new Date(tunnel.expiresAt).getTime() : Date.now() + 3_600_000;
+    const date = new Date(Math.max(base, Date.now() + 60_000));
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  });
+
+  const keepDescription = tunnel.expiresAt
+    ? `Expires in ${formatRemaining(tunnel.expiresAt)}`
+    : tunnel.expiresInSeconds
+      ? `Every ${Math.round(tunnel.expiresInSeconds / 60)}m`
+      : "No expiration";
+
+  const expirationOptions: SelectChoice[] = [
+    { value: "keep", label: "Keep current", description: keepDescription },
+    ...(tunnel.kind === "named" ? [{ value: "", label: "Manual release", description: "Remove automatic expiration" }] : []),
+    { value: "900", label: "15 minutes" },
+    { value: "3600", label: "1 hour" },
+    { value: "14400", label: "4 hours" },
+    { value: "86400", label: "24 hours" },
+    { value: "exact", label: "Specific date & time", description: "Choose an exact cutoff" },
+  ];
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const payload: UpdateTunnelInput = {
+      name,
+      description,
+      ...(isFileShare ? { path: sharedPath, tokenRequired } : { origin }),
+      ...(canEditHostname && proxyDomain && subdomain !== initialSubdomain ? { hostname: hostnameFromSubdomain(subdomain, proxyDomain) } : {}),
+      ...(expirationMode === "keep"
+        ? {}
+        : expirationMode === ""
+          ? { clearExpiration: true }
+          : expirationMode === "exact"
+            ? { expiresAt: new Date(expiresAt).toISOString() }
+            : { expiresInSeconds: Number(expirationMode) }),
+    };
+    void onComplete(() => window.antsNest.update(tunnel.id, payload));
+  }
+
+  return <div className="backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}><form className="modal" onSubmit={submit}>
+    <div className="modal-head"><div><h2>Edit tunnel</h2><p>Update target, metadata, or expiration in place without recreating the tunnel.</p></div><button type="button" className="icon-button close" onClick={onClose}><X size={18}/></button></div>
+    {error && <div className="error modal-error"><span>{error}</span><button type="button" onClick={onDismissError}><X size={15}/></button></div>}
+    <label>Name<input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Docs preview" required /></label>
+    {canEditHostname && <label>Public hostname<div className="input-prefix hostname-input"><span>https://</span><input value={subdomain} onChange={(event) => setSubdomain(event.target.value.toLowerCase())} placeholder="preview" pattern="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" maxLength={63} autoCapitalize="none" spellCheck={false} required /><span className="domain-suffix">.{proxyDomain}</span></div><small>Changing the subdomain moves the managed DNS record to an unused hostname.</small></label>}
+    <label>Description<input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What this link exposes and who it is for" maxLength={240} required /></label>
+    {!isFileShare ? <label>Local service<div className="input-prefix"><span>URL</span><input value={origin} onChange={(e) => setOrigin(e.target.value)} placeholder="3000 or http://localhost:3000" required /></div><small>Updates Cloudflare tunnel ingress live without disconnecting.</small></label> : <><label>File or folder path<div className="input-prefix path-input"><span>PATH</span><input value={sharedPath} onChange={(e) => setSharedPath(e.target.value)} placeholder="/home/me/project/file.html" required /><div className="path-actions"><button type="button" onClick={() => void window.antsNest.chooseSharePath("file").then((value) => value && setSharedPath(value))}><FileText size={13}/> Choose file</button><button type="button" onClick={() => void window.antsNest.chooseSharePath("folder").then((value) => value && setSharedPath(value))}><FolderOpen size={13}/> Choose folder</button></div></div><small>Restarts the built-in local file server with the updated path.</small></label><button type="button" className={`token-toggle ${tokenRequired ? "active" : ""}`} role="switch" aria-checked={tokenRequired} onClick={() => setTokenRequired((required) => !required)}><span className="token-copy"><strong>Require an access token</strong><small>Keeping token protection enabled preserves the existing token.</small></span><span className="token-switch" aria-hidden="true"><i/></span></button></>}
+    <label>Expiration<SelectMenu placement="up" value={expirationMode} icon={<Clock3 size={14}/>} options={expirationOptions} onChange={setExpirationMode}/>{expirationMode === "exact" && <div className="datetime-wrap"><Clock3 size={14}/><input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} required /></div>}</label>
+    <div className="modal-actions"><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? <><RefreshCw className="spin" size={15}/> Saving…</> : <><Check size={15}/> Save changes</>}</button></div>
   </form></div>;
 }
 

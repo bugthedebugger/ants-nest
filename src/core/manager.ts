@@ -6,9 +6,9 @@ import net from "node:net";
 import path from "node:path";
 import { doctor as binaryDoctor, ensureSafeCloudflared, installCloudflared, isRunning, spawnTunnel, stopProcess, waitUntilReady } from "./cloudflared";
 import { putProfile, readState, updateState, type State } from "./store";
-import { desktopFileNamedInputSchema, desktopFileQuickInputSchema, desktopNamedInputSchema, desktopQuickInputSchema, fileNamedInputSchema, fileQuickInputSchema, namedInputSchema, quickInputSchema, type DesktopFileNamedInput, type DesktopFileQuickInput, type DesktopNamedInput, type DesktopQuickInput, type FileNamedInput, type FileQuickInput, type NamedInput, type QuickInput, type TunnelProfile, type TunnelSession, type TunnelView } from "../shared/types";
+import { desktopFileNamedInputSchema, desktopFileQuickInputSchema, desktopNamedInputSchema, desktopQuickInputSchema, fileNamedInputSchema, fileQuickInputSchema, namedInputSchema, quickInputSchema, updateTunnelInputSchema, type DesktopFileNamedInput, type DesktopFileQuickInput, type DesktopNamedInput, type DesktopQuickInput, type FileNamedInput, type FileQuickInput, type NamedInput, type QuickInput, type TunnelProfile, type TunnelSession, type TunnelView, type UpdateTunnelInput } from "../shared/types";
 import { normalizeOrigin, slug, validateHostname } from "../shared/validation";
-import { createManagedTunnel, deleteManagedTunnel, saveCloudflareConfig } from "./cloudflare-api";
+import { createManagedTunnel, deleteManagedTunnel, saveCloudflareConfig, updateManagedTunnel } from "./cloudflare-api";
 import type { CloudflareSetupInput } from "../shared/types";
 import { parseExpirationTime } from "../shared/duration";
 import { paths } from "./paths";
@@ -207,6 +207,15 @@ async function writeShareConfig(id: string, sharedPath: string, port: number, to
   return { configFile, token };
 }
 
+async function rewriteShareConfig(configFile: string, sharedPath: string, port: number, tokenRequired: boolean) {
+  const existing = JSON.parse(await fs.readFile(configFile, "utf8")) as { token?: string };
+  const token = tokenRequired ? (existing.token || randomBytes(24).toString("base64url")) : undefined;
+  const temporary = `${configFile}.${process.pid}.tmp`;
+  await fs.writeFile(temporary, `${JSON.stringify({ path: sharedPath, port, ...(token ? { token } : {}) })}\n`, { mode: 0o600 });
+  await fs.rename(temporary, configFile);
+  return { token };
+}
+
 async function createFileTunnel(input: FileQuickInput | FileNamedInput, kind: "quick" | "named", hostnameMode: "quickshare" | "desktop", requestedHostname?: string) {
   const parsed = kind === "quick" ? fileQuickInputSchema.parse(input) : fileNamedInputSchema.parse(input);
   const status = await doctor();
@@ -307,6 +316,164 @@ async function createNamedWithHostname(parsed: NamedInput, requestedHostname?: s
   if (parsed.expiresAt) profile.fixedExpiresAt = parseExpirationTime(parsed.expiresAt);
   await updateState((state) => putProfile(state, profile, { profileId: profile.id, status: "stopped", publicUrl: `https://${hostname}` }));
   return startTunnel(profile.id);
+}
+
+export async function updateTunnel(idOrName: string, input: UpdateTunnelInput): Promise<TunnelView> {
+  const parsed = updateTunnelInputSchema.parse(input);
+  await refreshState();
+  const state = await readState();
+  const { profile, session } = locate(state, idOrName);
+  if (isRemoteTunnel(profile)) throw new Error("Remote access tunnel cannot be edited");
+
+  const isFileShare = Boolean(profile.sharedPath);
+  if (isFileShare && parsed.origin !== undefined) {
+    throw new Error("Cannot set a service origin on a file or folder share. Update its path instead.");
+  }
+  if (!isFileShare && (parsed.path !== undefined || parsed.tokenRequired !== undefined)) {
+    throw new Error("File path and token options only apply to file or folder shares.");
+  }
+  if (parsed.clearExpiration && profile.kind === "quick") {
+    throw new Error("Quick shares must have an expiration time");
+  }
+
+  const nextName = parsed.name ?? profile.name;
+  const nextDescription = parsed.description ?? profile.description;
+  const nextOrigin = !isFileShare && parsed.origin !== undefined ? normalizeOrigin(parsed.origin) : profile.origin;
+
+  let nextSharedPath = profile.sharedPath;
+  if (isFileShare && parsed.path !== undefined) {
+    const resolved = await fs.realpath(path.resolve(parsed.path)).catch(() => {
+      throw new Error(`File or folder does not exist: ${parsed.path}`);
+    });
+    const fileStat = await fs.stat(resolved);
+    if (!fileStat.isFile() && !fileStat.isDirectory()) throw new Error("Share path must be a regular file or directory");
+    nextSharedPath = resolved;
+  }
+  const nextTokenRequired = isFileShare ? (parsed.tokenRequired ?? profile.tokenRequired ?? true) : profile.tokenRequired;
+
+  let nextHostname = profile.hostname;
+  if (parsed.hostname !== undefined) {
+    const status = await doctor();
+    if (!status.authenticated || !status.proxyDomain) throw new Error("Complete Cloudflare Setup before updating a hostname");
+    nextHostname = resolveDesktopHostname(parsed.hostname, status.proxyDomain);
+  }
+
+  const hostnameChanged = Boolean(nextHostname && profile.hostname && nextHostname !== profile.hostname);
+  const originChanged = nextOrigin !== profile.origin;
+  let nextDnsRecordId = profile.dnsRecordId;
+  if (hostnameChanged || originChanged) {
+    if (profile.tunnelId && profile.hostname) {
+      const updated = await updateManagedTunnel({
+        tunnelId: profile.tunnelId,
+        currentHostname: profile.hostname,
+        hostname: nextHostname || profile.hostname,
+        origin: nextOrigin,
+        dnsRecordId: profile.dnsRecordId,
+      });
+      nextHostname = updated.hostname;
+      nextDnsRecordId = updated.dnsRecordId;
+    } else if (hostnameChanged) {
+      throw new Error("This tunnel does not have managed Cloudflare metadata and cannot change its hostname.");
+    }
+  }
+
+  const isActive = Boolean(session && (session.status === "online" || session.status === "starting"));
+  const sharedPathChanged = isFileShare && nextSharedPath !== profile.sharedPath;
+  const tokenRequiredChanged = isFileShare && nextTokenRequired !== (profile.tokenRequired ?? true);
+  let nextFileServerPid = session?.fileServerPid;
+  let shareToken: string | undefined;
+
+  if (isFileShare && (sharedPathChanged || tokenRequiredChanged)) {
+    if (!profile.shareConfigFile || !profile.localServerPort || !nextSharedPath) {
+      throw new Error("This file share is missing its local server configuration. Remove and recreate it.");
+    }
+    const rewritten = await rewriteShareConfig(profile.shareConfigFile, nextSharedPath, profile.localServerPort, Boolean(nextTokenRequired));
+    shareToken = rewritten.token;
+    if (isActive) {
+      await stopProcess(session?.fileServerPid);
+      nextFileServerPid = spawnFileServer(profile.shareConfigFile);
+      try {
+        await waitForLocalServer(profile.localServerPort, nextFileServerPid);
+      } catch (error) {
+        await stopProcess(nextFileServerPid);
+        throw error;
+      }
+    }
+  } else if (isFileShare && nextTokenRequired && profile.shareConfigFile && hostnameChanged) {
+    const existing = JSON.parse(await fs.readFile(profile.shareConfigFile, "utf8")) as { token?: string };
+    shareToken = existing.token;
+  }
+
+  const expirationChanged = Boolean(parsed.clearExpiration || parsed.expiresInSeconds !== undefined || parsed.expiresAt !== undefined);
+  let nextExpiresInSeconds = profile.expiresInSeconds;
+  let nextFixedExpiresAt = profile.fixedExpiresAt;
+  let nextSessionExpiresAt = session?.expiresAt;
+  if (parsed.clearExpiration) {
+    nextExpiresInSeconds = undefined;
+    nextFixedExpiresAt = undefined;
+    nextSessionExpiresAt = undefined;
+  } else if (parsed.expiresInSeconds !== undefined) {
+    nextExpiresInSeconds = parsed.expiresInSeconds;
+    nextFixedExpiresAt = undefined;
+    if (isActive) nextSessionExpiresAt = new Date(Date.now() + parsed.expiresInSeconds * 1000).toISOString();
+  } else if (parsed.expiresAt !== undefined) {
+    const exactIso = parseExpirationTime(parsed.expiresAt);
+    nextFixedExpiresAt = exactIso;
+    nextExpiresInSeconds = undefined;
+    if (isActive) nextSessionExpiresAt = exactIso;
+  }
+
+  const updatedState = await updateState((current) => {
+    const targetProfile = current.profiles.find((item) => item.id === profile.id);
+    if (!targetProfile) throw new Error(`Tunnel not found: ${idOrName}`);
+    targetProfile.name = nextName;
+    targetProfile.description = nextDescription;
+    targetProfile.origin = nextOrigin;
+    if (nextHostname) targetProfile.hostname = nextHostname;
+    if (nextDnsRecordId) targetProfile.dnsRecordId = nextDnsRecordId;
+    if (nextSharedPath) targetProfile.sharedPath = nextSharedPath;
+    if (nextTokenRequired !== undefined) targetProfile.tokenRequired = nextTokenRequired;
+    if (nextExpiresInSeconds !== undefined) targetProfile.expiresInSeconds = nextExpiresInSeconds;
+    else delete targetProfile.expiresInSeconds;
+    if (nextFixedExpiresAt !== undefined) targetProfile.fixedExpiresAt = nextFixedExpiresAt;
+    else delete targetProfile.fixedExpiresAt;
+
+    const targetSession = current.sessions.find((item) => item.profileId === profile.id);
+    if (targetSession) {
+      if (nextFileServerPid !== undefined) targetSession.fileServerPid = nextFileServerPid;
+      if (nextHostname && (targetSession.publicUrl || targetSession.baseUrl || isActive)) {
+        const baseUrl = `https://${nextHostname}`;
+        targetSession.baseUrl = baseUrl;
+        if (isFileShare && nextTokenRequired) {
+          if (shareToken) targetSession.publicUrl = `${baseUrl}/#token=${encodeURIComponent(shareToken)}`;
+        } else {
+          targetSession.publicUrl = baseUrl;
+        }
+      }
+      if (expirationChanged) {
+        if (nextSessionExpiresAt) targetSession.expiresAt = nextSessionExpiresAt;
+        else {
+          delete targetSession.expiresAt;
+          delete targetSession.expiryPid;
+        }
+      }
+    }
+    return { profile: { ...targetProfile }, session: targetSession ? { ...targetSession } : undefined };
+  });
+
+  if (expirationChanged && updatedState.session?.status === "online") {
+    await stopExpiryWorkers(profile.id);
+    if (updatedState.session.expiresAt) {
+      const expiryPid = spawnExpiryWorker(profile.id, updatedState.session.expiresAt);
+      await updateState((current) => {
+        const target = current.sessions.find((item) => item.profileId === profile.id);
+        if (target) target.expiryPid = expiryPid;
+      });
+      updatedState.session.expiryPid = expiryPid;
+    }
+  }
+
+  return view(updatedState.profile, updatedState.session);
 }
 
 export async function startTunnel(idOrName: string, preservedExpiresAt?: string): Promise<TunnelView> {

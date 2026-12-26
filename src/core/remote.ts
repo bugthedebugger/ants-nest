@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createDesktopFileQuick, createDesktopQuick, createQuickWithHostname, findRemoteTunnel, listTunnels, pauseTunnel, resumeRemoteTunnel, startTunnel, stopTunnel } from "./manager";
+import { createDesktopFileQuick, createDesktopQuick, createQuickWithHostname, findRemoteTunnel, listTunnels, pauseTunnel, resumeRemoteTunnel, startTunnel, stopTunnel, updateTunnel } from "./manager";
 import { remotePage } from "./remote-page";
 import { readCloudflareConfig } from "./cloudflare-api";
 import { clearRemoteDevices, deleteRemoteDevice, readRemotePersistence, saveRemoteDevice, setRemoteEnabled, updateRemoteDeviceLastSeen } from "./store";
@@ -133,6 +133,10 @@ function createRemoteServer(runtime: ActiveRemote) {
       if (request.method === "GET" && url.pathname === "/api/files") return json(response, 200, await browsablePath(url.searchParams.get("path")));
       if (request.method === "POST" && url.pathname === "/api/tunnels/quick") return json(response, 201, await createDesktopQuick(await body(request)));
       if (request.method === "POST" && url.pathname === "/api/tunnels/quick-file") return json(response, 201, await createDesktopFileQuick(await body(request)));
+      const editMatch = url.pathname.match(/^\/api\/tunnels\/([^/]+)$/);
+      if (request.method === "PATCH" && editMatch?.[1]) {
+        return json(response, 200, await updateTunnel(decodeURIComponent(editMatch[1]), await body(request)));
+      }
       const match = url.pathname.match(/^\/api\/tunnels\/([^/]+)\/(start|stop)$/);
       if (request.method === "POST" && match?.[1] && match[2]) {
         const tunnel = match[2] === "start" ? await startTunnel(decodeURIComponent(match[1])) : await stopTunnel(decodeURIComponent(match[1]));

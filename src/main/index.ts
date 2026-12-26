@@ -1,7 +1,7 @@
 import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
-import { updateCloudflared, configureCloudflare, createDesktopFileNamed, createDesktopFileQuick, createDesktopNamed, createDesktopQuick, doctor, isRemoteTunnel, listTunnels, reconcileExpiryWorkers, removeTunnel, startTunnel, stopTunnel, tunnelLogs } from "../core/manager";
-import { cloudflareSetupSchema, desktopFileNamedInputSchema, desktopFileQuickInputSchema, desktopNamedInputSchema, desktopQuickInputSchema, type RemoteAccessState, type ResolvedTheme } from "../shared/types";
+import { updateCloudflared, configureCloudflare, createDesktopFileNamed, createDesktopFileQuick, createDesktopNamed, createDesktopQuick, doctor, isRemoteTunnel, listTunnels, reconcileExpiryWorkers, removeTunnel, startTunnel, stopTunnel, tunnelLogs, updateTunnel } from "../core/manager";
+import { cloudflareSetupSchema, desktopFileNamedInputSchema, desktopFileQuickInputSchema, desktopNamedInputSchema, desktopQuickInputSchema, updateTunnelInputSchema, type RemoteAccessState, type ResolvedTheme } from "../shared/types";
 import { newRemotePairing, remoteStatus, remoteTunnelId, restoreRemoteAccess, revokeAllRemoteDevices, revokeRemoteDevice, shutdownRemoteAccess, startRemoteAccess, stopRemoteAccess } from "../core/remote";
 import { startStateChangeServer } from "../core/change-events";
 import { startAppControlServer, type AppControlRequest } from "../core/app-control";
@@ -158,6 +158,7 @@ function registerIpc() {
   ipcMain.handle("ants:quick-file", (_event, input) => createDesktopFileQuick(desktopFileQuickInputSchema.parse(input)));
   ipcMain.handle("ants:create-named", (_event, input) => createDesktopNamed(desktopNamedInputSchema.parse(input)));
   ipcMain.handle("ants:create-named-file", (_event, input) => createDesktopFileNamed(desktopFileNamedInputSchema.parse(input)));
+  ipcMain.handle("ants:update", (_event, id: unknown, input: unknown) => updateTunnel(String(id), updateTunnelInputSchema.parse(input)));
   ipcMain.handle("ants:start", (_event, id: unknown) => startTunnel(String(id)));
   ipcMain.handle("ants:stop", (_event, id: unknown) => stopTunnel(String(id)));
   ipcMain.handle("ants:remove", (_event, id: unknown) => removeTunnel(String(id)));

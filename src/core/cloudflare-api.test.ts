@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createManagedTunnel, deleteManagedTunnel, saveCloudflareConfig } from "./cloudflare-api";
+import { createManagedTunnel, deleteManagedTunnel, saveCloudflareConfig, updateManagedTunnel } from "./cloudflare-api";
 import { doctor } from "./cloudflared";
 
 let directory = "";
@@ -135,5 +135,80 @@ describe("Cloudflare API setup", () => {
     expect(tunnelDeleteAttempts).toBe(3);
     expect(connectionCleanups).toBe(1);
     expect(timer).toHaveBeenCalledTimes(2);
+  });
+
+  it("updates tunnel ingress in place when hostname is unchanged", async () => {
+    const calls: Array<{ url: string; init?: RequestInit | undefined }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith("/cfd_tunnel/tunnel-uuid/configurations") && init?.method === "PUT") return success({});
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    await fs.writeFile(path.join(directory, "cloudflare.json"), JSON.stringify(config), { mode: 0o600 });
+
+    const result = await updateManagedTunnel({
+      tunnelId: "tunnel-uuid",
+      currentHostname: "hearth.tunnels.example.com",
+      hostname: "hearth.tunnels.example.com",
+      origin: "http://127.0.0.1:8787",
+      dnsRecordId: "dns-id",
+    });
+    expect(result).toEqual({ hostname: "hearth.tunnels.example.com", dnsRecordId: "dns-id" });
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0]!.init?.body)).toContain("http://127.0.0.1:8787");
+  });
+
+  it("moves managed DNS and ingress safely when hostname changes", async () => {
+    const calls: Array<{ url: string; init?: RequestInit | undefined }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.includes("dns_records?name=new.tunnels.example.com")) return success([]);
+      if (url.includes("dns_records?name=old.tunnels.example.com")) {
+        return success([{ id: "old-dns-id", type: "CNAME", content: "tunnel-uuid.cfargotunnel.com", comment: "Managed by Ants Nest" }]);
+      }
+      if (url.endsWith("/dns_records") && init?.method === "POST") return success({ id: "new-dns-id" });
+      if (url.endsWith("/cfd_tunnel/tunnel-uuid/configurations") && init?.method === "PUT") return success({});
+      if (url.endsWith("/dns_records/old-dns-id") && init?.method === "DELETE") return success({ id: "old-dns-id" });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    await fs.writeFile(path.join(directory, "cloudflare.json"), JSON.stringify(config), { mode: 0o600 });
+
+    const result = await updateManagedTunnel({
+      tunnelId: "tunnel-uuid",
+      currentHostname: "old.tunnels.example.com",
+      hostname: "new.tunnels.example.com",
+      origin: "http://127.0.0.1:8787",
+      dnsRecordId: "old-dns-id",
+    });
+    expect(result).toEqual({ hostname: "new.tunnels.example.com", dnsRecordId: "new-dns-id" });
+    expect(calls.some((call) => call.url.endsWith("/dns_records/old-dns-id") && call.init?.method === "DELETE")).toBe(true);
+  });
+
+  it("rolls back the new DNS record if ingress update fails during hostname change", async () => {
+    const calls: Array<{ url: string; init?: RequestInit | undefined }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      if (url.includes("dns_records?name=new.tunnels.example.com")) return success([]);
+      if (url.includes("dns_records?name=old.tunnels.example.com")) {
+        return success([{ id: "old-dns-id", type: "CNAME", content: "tunnel-uuid.cfargotunnel.com", comment: "Managed by Ants Nest" }]);
+      }
+      if (url.endsWith("/dns_records") && init?.method === "POST") return success({ id: "new-dns-id" });
+      if (url.endsWith("/cfd_tunnel/tunnel-uuid/configurations") && init?.method === "PUT") {
+        return new Response(JSON.stringify({ success: false, result: null, errors: [{ message: "Ingress failed" }] }), { status: 500 });
+      }
+      if (url.endsWith("/dns_records/new-dns-id") && init?.method === "DELETE") return success({ id: "new-dns-id" });
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+    await fs.writeFile(path.join(directory, "cloudflare.json"), JSON.stringify(config), { mode: 0o600 });
+
+    await expect(updateManagedTunnel({
+      tunnelId: "tunnel-uuid",
+      currentHostname: "old.tunnels.example.com",
+      hostname: "new.tunnels.example.com",
+      origin: "http://127.0.0.1:8787",
+      dnsRecordId: "old-dns-id",
+    })).rejects.toThrow("Ingress failed");
+    expect(calls.some((call) => call.url.endsWith("/dns_records/new-dns-id") && call.init?.method === "DELETE")).toBe(true);
+    expect(calls.some((call) => call.url.endsWith("/dns_records/old-dns-id") && call.init?.method === "DELETE")).toBe(false);
   });
 });

@@ -70,7 +70,7 @@ ants create <name> \
 
 For a named file or folder share, replace `--url` with `--path <file-or-folder>`. Token verification remains enabled by default; `--no-token` is the explicit opt-out.
 
-Add `--expires <duration>` or `--expires-at <ISO timestamp>` when a cutoff is known. The CLI always derives `<name>-share.<configured-domain>`.
+Add `--expires <duration>` or `--expires-at <ISO timestamp>` when a cutoff is known. By default, the CLI derives `<name>-share.<configured-domain>`. When the user explicitly requests an exact subdomain (for example `hearth.<configured-domain>`), pass `--hostname <subdomain>` (accepts either a first-level label like `hearth` or the full first-level hostname). Ants Nest still refuses to replace any occupied Cloudflare DNS record.
 
 ## Report the result
 
@@ -100,6 +100,26 @@ ants remote disable --json
 ```
 
 Use `remote pair` only when the user asks to authorize a new device. It prints the complete single-use Remote access URL and a terminal QR code; generating another pairing invalidates the prior unclaimed pairing code but does not revoke existing devices. Every paired browser receives its own token. Use the full device ID returned by `remote status --json` when revoking one browser.
+
+## Edit an existing tunnel
+
+Update a tunnel's local target, file/folder path, metadata, or expiration in place without deleting the tunnel or changing its public hostname:
+
+```bash
+ants edit <profile-id> \
+  --url http://127.0.0.1:8787 \
+  --json
+```
+
+Supported flags:
+
+- `--url <port-or-url>` for local service tunnels (updates Cloudflare ingress live)
+- `--path <file-or-folder>`, `--token`, or `--no-token` for file/folder shares (restarts the built-in file server)
+- `--hostname <subdomain>` to move the tunnel to a different unused first-level subdomain
+- `--name <name>` and `--description <description>`
+- `--expires <duration>`, `--expires-at <ISO timestamp>`, or `--clear-expires` (named tunnels only)
+
+Remote access tunnels cannot be edited.
 
 ## Inspect and troubleshoot
 
@@ -142,5 +162,5 @@ Then run `ants update` only when the user asked for the update or confirmed it. 
 - Never pass, print, or persist a Cloudflare API token.
 - Never use `--api-token` in automation. If explicitly authorized to configure, prefer environment variables or `--api-token-stdin`.
 - Never attempt to replace an occupied hostname. Ants Nest deliberately has no override flag.
-- Do not bypass the CLI suffix rules. In Electron or an authorized Remote access dashboard, the user chooses only the first-level subdomain label; Ants Nest appends the configured base domain.
+- Only pass `--hostname <subdomain>` on `ants create` or `ants edit` when the user explicitly requests a specific subdomain; otherwise let Ants Nest derive `<name>-quick.<domain>` or `<name>-share.<domain>`. Always stay within a single first-level subdomain under the configured domain.
 - Treat Remote access as persistent user state, not a disposable process. Never stop or disable it unless the user explicitly names Remote access as the target.

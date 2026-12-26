@@ -16,6 +16,7 @@ const api: AntsNestApi = {
   quickFile: (input) => ipcRenderer.invoke("ants:quick-file", input),
   createNamed: (input) => ipcRenderer.invoke("ants:create-named", input),
   createNamedFile: (input) => ipcRenderer.invoke("ants:create-named-file", input),
+  update: (id, input) => ipcRenderer.invoke("ants:update", id, input),
   start: (id) => ipcRenderer.invoke("ants:start", id),
   stop: (id) => ipcRenderer.invoke("ants:stop", id),
   remove: (id) => ipcRenderer.invoke("ants:remove", id),

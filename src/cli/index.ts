@@ -7,9 +7,9 @@ import packageMetadata from "../../package.json";
 import { requestAppControl } from "../core/app-control";
 import { checkCliUpdate, runCliUpdate } from "../core/cli-update";
 import { createUpdateProgressReporter } from "./update-progress";
-import { updateCloudflared, configureCloudflare, createFileNamed, createFileQuick, createNamed, createQuick, doctor, listTunnels, removeTunnel, startTunnel, stopTunnel, tunnelLogs } from "../core/manager";
+import { updateCloudflared, configureCloudflare, createDesktopFileNamed, createDesktopNamed, createFileNamed, createFileQuick, createNamed, createQuick, doctor, listTunnels, removeTunnel, startTunnel, stopTunnel, tunnelLogs, updateTunnel } from "../core/manager";
 import { parseDuration, parseExpirationTime } from "../shared/duration";
-import type { CloudflareSetupInput, RemoteAccessState } from "../shared/types";
+import type { CloudflareSetupInput, RemoteAccessState, UpdateTunnelInput } from "../shared/types";
 import { formatTunnelList } from "./format";
 
 const program = new Command();
@@ -181,6 +181,7 @@ program.command("create")
   .requiredOption("-d, --description <description>", "what this hostname exposes")
   .option("-u, --url <origin>", "local port or URL")
   .option("--path <path>", "share this file or folder using Ants Nest's built-in server")
+  .option("--hostname <subdomain>", "custom first-level subdomain or hostname under the configured domain")
   .option("--no-token", "make a file/folder share public without token verification")
   .option("-e, --expires <duration>", "release the hostname after 15m, 1h, 4h, or 1d")
   .option("--expires-at <date-time>", "release the hostname at an exact ISO or local date-time")
@@ -191,8 +192,12 @@ program.command("create")
     if (Boolean(options.url) === Boolean(options.path)) throw new Error("Use exactly one of --url <origin> or --path <file-or-folder>");
     const expiration = { ...(options.expires ? { expiresInSeconds: parseDuration(options.expires) } : {}), ...(options.expiresAt ? { expiresAt: parseExpirationTime(options.expiresAt) } : {}) };
     const tunnel = options.path
-      ? await createFileNamed({ name, description: options.description, path: path.resolve(options.path), tokenRequired: options.token, ...expiration })
-      : await createNamed({ name, description: options.description, origin: options.url, ...expiration });
+      ? options.hostname
+        ? await createDesktopFileNamed({ name, description: options.description, path: path.resolve(options.path), hostname: options.hostname, tokenRequired: options.token, ...expiration })
+        : await createFileNamed({ name, description: options.description, path: path.resolve(options.path), tokenRequired: options.token, ...expiration })
+      : options.hostname
+        ? await createDesktopNamed({ name, description: options.description, origin: options.url, hostname: options.hostname, ...expiration })
+        : await createNamed({ name, description: options.description, origin: options.url, ...expiration });
     await tunnelOutput(tunnel, options);
   }));
 program.command("list").alias("ls").description("List tunnel profiles and live status").option("--json").action((options) => wrap(async () => {
@@ -204,6 +209,41 @@ program.command("list").alias("ls").description("List tunnel profiles and live s
 program.command("start").argument("<id-or-name>").option("--qr", "print a terminal QR code for the share link").option("--json").action((id, options) => wrap(async () => {
   await tunnelOutput(await startTunnel(id), options);
 }));
+program.command("edit")
+  .description("Edit an existing tunnel's target, metadata, hostname, or expiration in place")
+  .argument("<id-or-name>")
+  .option("-n, --name <name>", "new display name")
+  .option("-d, --description <description>", "new description")
+  .option("-u, --url <origin>", "new local port or origin URL (service tunnels)")
+  .option("--path <path>", "new file or folder path (file shares)")
+  .option("--hostname <subdomain>", "new first-level subdomain or hostname under the configured domain")
+  .option("--token", "require an access token (file shares)")
+  .option("--no-token", "make a file/folder share public without token verification")
+  .option("-e, --expires <duration>", "set a new expiration duration (e.g. 15m, 1h, 4h, 1d)")
+  .option("--expires-at <date-time>", "set an exact ISO or local date-time expiration")
+  .option("--clear-expires", "remove automatic expiration from a named tunnel")
+  .option("--qr", "print a terminal QR code for the share link")
+  .option("--json", "machine-readable output")
+  .action((id, options) => wrap(async () => {
+    if (options.expires && options.expiresAt) throw new Error("Use either --expires or --expires-at, not both");
+    if (options.clearExpires && (options.expires || options.expiresAt)) throw new Error("Cannot combine --clear-expires with --expires or --expires-at");
+    if (options.url && options.path) throw new Error("Use either --url or --path, not both");
+    const input: UpdateTunnelInput = {
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.description !== undefined ? { description: options.description } : {}),
+      ...(options.url !== undefined ? { origin: options.url } : {}),
+      ...(options.path !== undefined ? { path: path.resolve(options.path) } : {}),
+      ...(options.hostname !== undefined ? { hostname: options.hostname } : {}),
+      ...(typeof options.token === "boolean" ? { tokenRequired: options.token } : {}),
+      ...(options.expires ? { expiresInSeconds: parseDuration(options.expires) } : {}),
+      ...(options.expiresAt ? { expiresAt: parseExpirationTime(options.expiresAt) } : {}),
+      ...(options.clearExpires ? { clearExpiration: true } : {}),
+    };
+    if (!Object.keys(input).length) {
+      throw new Error("Provide at least one field to update (e.g. --url, --hostname, --name, --description, --path, --expires, --expires-at, or --clear-expires)");
+    }
+    await tunnelOutput(await updateTunnel(id, input), options);
+  }));
 program.command("qr").description("Show a terminal QR code for a started share link").argument("<id-or-name>").option("--json").action((id, options) => wrap(async () => {
   await existingTunnelQr(id, options.json);
 }));

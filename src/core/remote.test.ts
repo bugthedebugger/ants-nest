@@ -6,7 +6,7 @@ import { newRemotePairing, remoteStatus, restoreRemoteAccess, revokeRemoteDevice
 import { startStateChangeServer } from "./change-events";
 
 let directory = "";
-let dnsCreated = false;
+let dnsRecords = new Map<string, { id: string; type: string; content: string; comment: string }>();
 let tunnelCreateCount = 0;
 const nativeFetch = globalThis.fetch;
 
@@ -15,7 +15,7 @@ function success(result: unknown) {
 }
 
 beforeEach(async () => {
-  directory = await fs.mkdtemp(path.join(os.tmpdir(), "ants-remote-test-"));
+  directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ants-remote-test-")));
   const binary = path.join(directory, "fake-cloudflared");
   await fs.writeFile(binary, `#!/usr/bin/env node
 const args = process.argv.slice(2);
@@ -32,15 +32,32 @@ setInterval(() => {}, 1000);
   await fs.writeFile(path.join(process.env.ANTS_NEST_HOME, "cloudflare.json"), JSON.stringify({
     proxyDomain: "tunnels.example.com", zoneId: "a".repeat(32), accountId: "b".repeat(32), apiToken: "test_api_token_that_is_long_enough",
   }), { mode: 0o600 });
-  dnsCreated = false;
+  dnsRecords = new Map();
   tunnelCreateCount = 0;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (url.startsWith("http://127.0.0.1:")) return nativeFetch(url, init);
-    if (url.includes("dns_records?name=")) return success(dnsCreated ? [{ id: "dns-id", type: "CNAME", content: "tunnel-uuid.cfargotunnel.com", comment: "Managed by Ants Nest" }] : []);
-    if (url.endsWith("/cfd_tunnel") && init?.method === "POST") { tunnelCreateCount += 1; return success({ id: "tunnel-uuid", token: "connector-token" }); }
+    if (url.includes("dns_records?name=")) {
+      const name = new URL(url).searchParams.get("name") || "";
+      const record = dnsRecords.get(name);
+      return success(record ? [record] : []);
+    }
+    if (url.endsWith("/cfd_tunnel") && init?.method === "POST") { tunnelCreateCount += 1; return success({ id: `tunnel-uuid-${tunnelCreateCount}`, token: "connector-token" }); }
     if (url.endsWith("/configurations") && init?.method === "PUT") return success({});
-    if (url.endsWith("/dns_records") && init?.method === "POST") { dnsCreated = true; return success({ id: "dns-id" }); }
-    if (init?.method === "DELETE") { if (url.includes("/dns_records/")) dnsCreated = false; return success({}); }
+    if (url.endsWith("/dns_records") && init?.method === "POST") {
+      const payload = JSON.parse(String(init.body)) as { name: string; content: string; comment: string };
+      const id = `dns-${payload.name}`;
+      dnsRecords.set(payload.name, { id, type: "CNAME", content: payload.content, comment: payload.comment });
+      return success({ id });
+    }
+    if (init?.method === "DELETE") {
+      if (url.includes("/dns_records/")) {
+        const recordId = url.split("/dns_records/")[1];
+        for (const [name, record] of dnsRecords.entries()) {
+          if (record.id === recordId) dnsRecords.delete(name);
+        }
+      }
+      return success({});
+    }
     throw new Error(`Unexpected request: ${url}`);
   }));
 });
@@ -84,6 +101,32 @@ describe("remote access server", () => {
     expect(authorized.status).toBe(200);
     expect(await authorized.json()).toEqual([]);
 
+    const createdViaRemote = await fetch(`${state.localUrl}/api/tunnels/quick`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Remote Service", description: "Initial", hostname: "svc.tunnels.example.com",
+        origin: "3000", expiresInSeconds: 900,
+      }),
+    });
+    expect(createdViaRemote.status).toBe(201);
+    const remoteTunnel = await createdViaRemote.json() as { id: string };
+
+    const editedViaRemote = await fetch(`${state.localUrl}/api/tunnels/${encodeURIComponent(remoteTunnel.id)}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ origin: "http://127.0.0.1:8787", description: "Updated target" }),
+    });
+    expect(editedViaRemote.status).toBe(200);
+    expect(await editedViaRemote.json()).toMatchObject({ id: remoteTunnel.id, origin: "http://127.0.0.1:8787", description: "Updated target" });
+
+    const stoppedViaRemote = await fetch(`${state.localUrl}/api/tunnels/${encodeURIComponent(remoteTunnel.id)}/stop`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(stoppedViaRemote.status).toBe(200);
+
     const browsed = await fetch(`${state.localUrl}/api/files?path=${encodeURIComponent(directory)}`, { headers: { Authorization: `Bearer ${credentials.token}` } });
     expect(browsed.status).toBe(200);
     expect(await browsed.json()).toMatchObject({
@@ -126,10 +169,11 @@ describe("remote access server", () => {
     expect(invalidatedPairing.status).toBe(401);
     expect(newRemotePairing().pairingUrl).not.toBe(pendingPairing.pairingUrl);
 
+    const createsBeforeRestore = tunnelCreateCount;
     await shutdownRemoteAccess();
     const restored = await restoreRemoteAccess();
     expect(restored.enabled).toBe(true);
-    expect(tunnelCreateCount).toBe(1);
+    expect(tunnelCreateCount).toBe(createsBeforeRestore);
     expect(restored.pairingUrl).toBeUndefined();
     expect(restored.devices.map((device) => device.id)).toEqual([secondCredentials.device.id]);
     const authorizedAfterRestart = await fetch(`${restored.localUrl}/api/tunnels`, { headers: { Authorization: `Bearer ${secondCredentials.token}` } });

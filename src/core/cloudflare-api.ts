@@ -130,6 +130,64 @@ export async function createManagedTunnel(input: { id: string; name: string; hos
   }
 }
 
+export async function updateManagedTunnel(input: {
+  tunnelId: string;
+  currentHostname: string;
+  hostname: string;
+  origin: string;
+  dnsRecordId?: string | undefined;
+}): Promise<{ hostname: string; dnsRecordId?: string | undefined }> {
+  const config = await readCloudflareConfig();
+  if (!config) throw new Error("Cloudflare API configuration is missing. Complete Setup first.");
+  const currentHostname = validateHostname(input.currentHostname);
+  const nextHostname = validateHostname(input.hostname);
+  if (nextHostname !== config.proxyDomain && !nextHostname.endsWith(`.${config.proxyDomain}`)) {
+    throw new Error(`Hostname must be ${config.proxyDomain} or a subdomain of it`);
+  }
+  if (nextHostname === currentHostname) {
+    await request(config, `/accounts/${config.accountId}/cfd_tunnel/${input.tunnelId}/configurations`, {
+      method: "PUT",
+      body: JSON.stringify({ config: { ingress: [{ hostname: nextHostname, service: input.origin }, { service: "http_status:404" }] } }),
+    });
+    return { hostname: nextHostname, dnsRecordId: input.dnsRecordId };
+  }
+  const existingNextRecords = await request<Array<{ id: string; type: string }>>(
+    config,
+    `/zones/${config.zoneId}/dns_records?name=${encodeURIComponent(nextHostname)}&per_page=100`,
+  );
+  if (existingNextRecords.length) {
+    const types = [...new Set(existingNextRecords.map((record) => record.type))].sort().join(", ");
+    throw new Error(`Hostname ${nextHostname} is already in use by Cloudflare DNS${types ? ` (${types})` : ""}. Choose an unused hostname.`);
+  }
+  const currentRecords = await request<Array<{ id: string; type: string; content?: string; comment?: string }>>(
+    config,
+    `/zones/${config.zoneId}/dns_records?name=${encodeURIComponent(currentHostname)}&per_page=100`,
+  );
+  const expectedContent = `${input.tunnelId}.cfargotunnel.com`;
+  const owned = currentRecords.find((record) =>
+    record.type === "CNAME" && record.content?.toLowerCase().replace(/\.$/, "") === expectedContent &&
+    (record.id === input.dnsRecordId || (!input.dnsRecordId && record.comment === "Managed by Ants Nest")),
+  );
+  if (currentRecords.length && !owned) {
+    throw new Error(`Refusing to release ${currentHostname}: its DNS record is not owned by this Ants Nest tunnel.`);
+  }
+  const dnsBody = JSON.stringify({ type: "CNAME", name: nextHostname, content: `${input.tunnelId}.cfargotunnel.com`, proxied: true, ttl: 1, comment: "Managed by Ants Nest" });
+  const newDnsRecord = await request<{ id: string }>(config, `/zones/${config.zoneId}/dns_records`, { method: "POST", body: dnsBody });
+  try {
+    await request(config, `/accounts/${config.accountId}/cfd_tunnel/${input.tunnelId}/configurations`, {
+      method: "PUT",
+      body: JSON.stringify({ config: { ingress: [{ hostname: nextHostname, service: input.origin }, { service: "http_status:404" }] } }),
+    });
+  } catch (error) {
+    await request(config, `/zones/${config.zoneId}/dns_records/${newDnsRecord.id}`, { method: "DELETE" }).catch(() => undefined);
+    throw error;
+  }
+  if (owned) {
+    await request(config, `/zones/${config.zoneId}/dns_records/${owned.id}`, { method: "DELETE" });
+  }
+  return { hostname: nextHostname, dnsRecordId: newDnsRecord.id };
+}
+
 export async function deleteManagedTunnel(input: { tunnelId: string; hostname: string; dnsRecordId?: string | undefined }) {
   const config = await readCloudflareConfig();
   if (!config) throw new Error("Cloudflare API configuration is missing. Cannot release the named hostname.");

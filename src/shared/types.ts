@@ -138,6 +138,22 @@ export const desktopNamedInputSchema = z.intersection(namedInputSchema, z.object
 export const desktopFileQuickInputSchema = z.intersection(fileQuickInputSchema, z.object({ hostname: desktopHostnameSchema }));
 export const desktopFileNamedInputSchema = z.intersection(fileNamedInputSchema, z.object({ hostname: desktopHostnameSchema }));
 
+export const updateTunnelInputSchema = z.object({
+  name: shareNameSchema.optional(),
+  description: z.string().trim().min(1, "Description is required").max(240).optional(),
+  origin: z.string().trim().min(1).optional(),
+  path: z.string().trim().min(1, "File or folder path is required").optional(),
+  tokenRequired: z.boolean().optional(),
+  hostname: desktopHostnameSchema.optional(),
+  expiresInSeconds: z.number().int().min(60).max(2_592_000).optional(),
+  expiresAt: z.string().datetime().optional(),
+  clearExpiration: z.boolean().optional(),
+}).refine((input) => !(input.expiresInSeconds && input.expiresAt), {
+  message: "Choose a duration or an exact expiration time, not both",
+}).refine((input) => !(input.clearExpiration && (input.expiresInSeconds || input.expiresAt)), {
+  message: "Cannot clear expiration while setting a new expiration",
+});
+
 export type QuickInput = z.input<typeof quickInputSchema>;
 export type NamedInput = z.input<typeof namedInputSchema>;
 export type DesktopQuickInput = z.input<typeof desktopQuickInputSchema>;
@@ -146,6 +162,7 @@ export type FileQuickInput = z.input<typeof fileQuickInputSchema>;
 export type FileNamedInput = z.input<typeof fileNamedInputSchema>;
 export type DesktopFileQuickInput = z.input<typeof desktopFileQuickInputSchema>;
 export type DesktopFileNamedInput = z.input<typeof desktopFileNamedInputSchema>;
+export type UpdateTunnelInput = z.input<typeof updateTunnelInputSchema>;
 export type ResolvedTheme = "light" | "dark";
 
 export type AntsNestApi = {
@@ -159,6 +176,7 @@ export type AntsNestApi = {
   quickFile(input: DesktopFileQuickInput): Promise<TunnelView>;
   createNamed(input: DesktopNamedInput): Promise<TunnelView>;
   createNamedFile(input: DesktopFileNamedInput): Promise<TunnelView>;
+  update(id: string, input: UpdateTunnelInput): Promise<TunnelView>;
   start(id: string): Promise<TunnelView>;
   stop(id: string): Promise<TunnelView>;
   remove(id: string): Promise<void>;
